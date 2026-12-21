@@ -1,0 +1,6 @@
+.venv/
+.env
+astro/
+.git/
+__pycache__/
+start.sh

@@ -1,36 +1,62 @@
-from fastapi import FastAPI, UploadFile
+import os
+import uuid
 from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, UploadFile
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    astro_dir: Path  # no default: refuse to start without it (env ASTRO_DIR)
+    model_config = SettingsConfigDict(env_file=".env")
+
+
+settings = Settings()
+ASTRO_DIR = settings.astro_dir
+
+# Fail fast: never mkdir the destination. A wrong path must crash at startup,
+# not silently save photos somewhere that disappears with the container.
+if not ASTRO_DIR.is_dir():
+    raise SystemExit(f"ASTRO_DIR={ASTRO_DIR} does not exist, refusing to start")
+
+# Unfinished uploads live here. Same drive as ASTRO_DIR, so the final rename is instant.
+INCOMING = ASTRO_DIR / ".incoming"
+INCOMING.mkdir(exist_ok=True)
 
 app = FastAPI()
 
 
-# @app.get("/")
-# async def root():
-#     return {"message": "Hello World"}
+def free_path(name: str) -> Path:
+    """M42.jpg -> M42-1.jpg -> M42-2.jpg ... so an upload never overwrites a photo."""
+    dest = ASTRO_DIR / name
+    n = 1
+    while dest.exists():
+        dest = ASTRO_DIR / f"{Path(name).stem}-{n}{Path(name).suffix}"
+        n += 1
+    return dest
 
-# @app.get("/numbers")
-# async def get_numbers():
-#     return [1, 2, 3, 4, 5]
 
-# @app.get("/search")
-# async def search(q: str | None = None):
-#     return {"query_received": q}
+@app.get("/health")
+def health():
+    if not os.access(ASTRO_DIR, os.W_OK):
+        raise HTTPException(503, "astro dir not writable")
+    return {"status": "ok"}
 
-# @app.get("/items/{item_id}")
-# async def read_item(item_id: int):
-#     return {"item_id": item_id, "name": "Laptop"}
-
-INCOMING = Path("../astro")
-INCOMING.mkdir(parents = True, exist_ok = True)
 
 @app.post("/upload")
 async def upload(file: UploadFile):
-    name = Path(file.filename).name
-    dest = INCOMING / name  
+    name = Path(file.filename or "").name  # strip any "../" path tricks
+    if not name or name.startswith("."):
+        raise HTTPException(400, "bad filename")
+
+    tmp = INCOMING / f"{uuid.uuid4().hex}.part"
     size = 0
-    with dest.open("wb") as f:
-        while chunk := await file.read(1024*1024):
+    with tmp.open("wb") as f:
+        while chunk := await file.read(1024 * 1024):
             f.write(chunk)
             size += len(chunk)
-    return {"filename": name, "bytes": size}
-         
+
+    # Only a complete file ever appears under its real name.
+    dest = free_path(name)
+    tmp.rename(dest)
+    return {"filename": dest.name, "bytes": size}
